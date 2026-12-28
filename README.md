@@ -1,7 +1,10 @@
 # Lidl → Telegram
 
 Svakog jutra proverava lidl.rs i na Telegram kanal šalje **nove** ponude za brendove
-PARKSIDE, LIVARNO, SILVERCREST i ERNESTO: ime, cenu i trajanje ponude.
+PARKSIDE, LIVARNO, SILVERCREST i ERNESTO: sliku, ime, cenu i trajanje ponude.
+
+Prvo pokretanje šalje tekstualni spisak svih aktuelnih ponuda. Posle toga svaka nova ponuda
+stiže kao zasebna poruka sa slikom, bez zvuka.
 
 ## Podešavanje
 
@@ -25,6 +28,7 @@ PARKSIDE, LIVARNO, SILVERCREST i ERNESTO: ime, cenu i trajanje ponude.
 ## Lokalno
 
 ```bash
+python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 python3 lidl_bot.py --dry-run   # samo ispis, ništa se ne šalje
 python3 -m unittest
 ```

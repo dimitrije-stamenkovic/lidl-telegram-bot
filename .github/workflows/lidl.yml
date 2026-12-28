@@ -14,16 +14,22 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+
+      - name: Instaliraj Pillow
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -r requirements.txt
 
       - name: Proveri ponude i pošalji na Telegram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           BRANDS: ${{ vars.BRANDS }}
-        run: python3 lidl_bot.py
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" lidl_bot.py
 
       - name: Sačuvaj stanje
         if: always()

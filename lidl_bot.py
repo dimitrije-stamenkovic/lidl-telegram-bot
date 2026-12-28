@@ -2,6 +2,7 @@
 """Šalje nove Lidl Srbija ponude za izabrane brendove na Telegram kanal."""
 import argparse
 import html
+import io
 import json
 import os
 import sys
@@ -9,6 +10,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -24,15 +26,13 @@ MAX_CHARS = 4000  # Telegram limit je 4096
 MAX_ITEMS = 40  # Telegram limit je 100 entiteta po poruci, a stavka troši 2
 
 
-def request_json(url, data=None):
+def request(url, body=None, content_type=None):
     headers = {"User-Agent": "Mozilla/5.0", "Accept": "*/*"}
-    body = None
-    if data is not None:
-        body = json.dumps(data).encode()
-        headers["Content-Type"] = "application/json"
+    if content_type:
+        headers["Content-Type"] = content_type
     req = urllib.request.Request(url, data=body, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.load(resp)
+        return resp.read()
 
 
 def search(query, offset):
@@ -42,7 +42,7 @@ def search(query, offset):
     })
     for attempt in range(3):
         try:
-            return request_json(f"{BASE_URL}/q/api/search?{params}")
+            return json.loads(request(f"{BASE_URL}/q/api/search?{params}"))
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
             if attempt == 2:
                 raise
@@ -52,6 +52,16 @@ def search(query, offset):
 def brand_matches(name, brand):
     name, brand = name.upper(), brand.upper()
     return name == brand or name.startswith(brand + " ")
+
+
+def pick_image(data):
+    """Veća slika u formatu 4:3, a ako je nema, osnovna."""
+    for image in (data.get("imageList_V2") or [])[:1]:
+        for variant in image.get("variants") or []:
+            url = (variant.get("sizes") or {}).get("mediumUrl")
+            if variant.get("ratio") == "4:3" and url:
+                return url
+    return data.get("image")
 
 
 def parse_product(data):
@@ -71,6 +81,7 @@ def parse_product(data):
         "code": str(data["productId"]),
         "name": data["fullTitle"],
         "url": BASE_URL + data["canonicalPath"],
+        "image": pick_image(data),
         "price": amount,
         "old_price": old,
         "note": note,
@@ -156,19 +167,69 @@ def build_messages(products):
     return messages
 
 
-def send_message(token, chat_id, text):
-    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
-               "link_preview_options": {"is_disabled": True}}
+class TelegramError(RuntimeError):
+    pass
+
+
+def telegram(token, method, body, content_type):
     for _ in range(5):
         try:
-            request_json(f"https://api.telegram.org/bot{token}/sendMessage", payload)
+            request(f"https://api.telegram.org/bot{token}/{method}", body, content_type)
             return
         except urllib.error.HTTPError as err:
-            body = err.read().decode(errors="replace")
+            error = err.read().decode(errors="replace")
             if err.code != 429:
-                raise RuntimeError(f"Telegram greška {err.code}: {body}") from None
-            time.sleep(json.loads(body)["parameters"]["retry_after"] + 1)
-    raise RuntimeError("Telegram: previše zahteva, odustajem")
+                raise TelegramError(f"Telegram greška {err.code}: {error}") from None
+            time.sleep(json.loads(error)["parameters"]["retry_after"] + 1)
+    raise TelegramError("Telegram: previše zahteva, odustajem")
+
+
+def send_message(token, chat_id, text, silent=False):
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+               "disable_notification": silent,
+               "link_preview_options": {"is_disabled": True}}
+    telegram(token, "sendMessage", json.dumps(payload).encode(), "application/json")
+
+
+def to_jpeg(raw):
+    """Stavlja sliku na belu podlogu; providna pozadina bi u JPEG-u pocrnela."""
+    from PIL import Image
+
+    with Image.open(io.BytesIO(raw)) as source:
+        image = source.convert("RGBA")
+    canvas = Image.new("RGBA", image.size, "white")
+    canvas.alpha_composite(image)
+    out = io.BytesIO()
+    canvas.convert("RGB").save(out, "JPEG", quality=90)
+    return out.getvalue()
+
+
+def multipart(fields, photo):
+    boundary = uuid.uuid4().hex
+    parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'
+             f"{value}\r\n".encode() for name, value in fields.items()]
+    parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+                 'filename="photo.jpg"\r\nContent-Type: image/jpeg\r\n\r\n'.encode())
+    parts.append(photo + f"\r\n--{boundary}--\r\n".encode())
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def send_product(token, chat_id, product):
+    """Šalje sliku sa opisom, a ako slika ne uspe, samo tekst."""
+    text = format_product(product)
+    try:
+        photo = to_jpeg(request(product["image"]))
+    except Exception as err:  # loša slika ne sme da zaustavi ponudu
+        print(f"Bez slike za {product['name']}: {err!r}")
+        send_message(token, chat_id, text, silent=True)
+        return
+    fields = {"chat_id": chat_id, "caption": text, "parse_mode": "HTML",
+              "disable_notification": "true"}
+    try:
+        telegram(token, "sendPhoto", *multipart(fields, photo))
+    except TelegramError as err:
+        print(f"Slika odbijena za {product['name']}: {err}")
+        send_message(token, chat_id, text, silent=True)
 
 
 def load_state():
@@ -203,16 +264,27 @@ def main():
     now = time.time()
     state = load_state()
     new = select_new(products, state, now)
-    messages = build_messages(new)
+    # Prvi put ima previše ponuda za pojedinačne slike, pa ide tekstualni spisak.
+    first_run = not STATE_FILE.exists()
+    if first_run:
+        messages = build_messages(new)
+    else:
+        messages = [(format_product(p), [p]) for p in new]
     print(f"Pronađeno: {len(products)}, novo: {len(new)}, poruka: {len(messages)}")
 
     for i, (text, batch) in enumerate(messages):
         if args.dry_run:
-            print(f"\n--- poruka {i + 1} ---\n{text}")
+            print(f"\n--- poruka {i + 1} ---")
+            if not first_run:
+                print(f"[slika: {batch[0]['image']}]")
+            print(text)
             continue
         if i:
             time.sleep(3)  # Telegram dozvoljava oko 20 poruka u minuti po kanalu
-        send_message(token, chat_id, text)
+        if first_run:
+            send_message(token, chat_id, text)
+        else:
+            send_product(token, chat_id, batch[0])
         # Čuva se posle svake poruke, da prekid ne izazove duplikate.
         state.update({offer_key(p): p["end"] for p in batch})
         save_state(state, now)
