@@ -1,0 +1,37 @@
+name: Lidl ponude
+
+on:
+  schedule:
+    - cron: "17 6 * * *" # UTC: 07:17 zimi, 08:17 leti po Beogradu
+  workflow_dispatch:
+
+permissions:
+  contents: write # za čuvanje state.json
+
+concurrency:
+  group: lidl
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Proveri ponude i pošalji na Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BRANDS: ${{ vars.BRANDS }}
+        run: python3 lidl_bot.py
+
+      - name: Sačuvaj stanje
+        if: always()
+        run: |
+          [ -f state.json ] || exit 0
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Ažuriraj poslate ponude"
+          git push
